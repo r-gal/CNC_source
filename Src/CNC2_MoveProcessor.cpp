@@ -124,7 +124,7 @@ void MoveProcessor_c::InitLine(MoveProcData_st* runData_p, CNC_moveSig_c* moveSi
     float maxLen = runData_p->maxSegLen;
     maxLen*= 0.001;
 
-    float length = sqrtf(x*x + y*y + z+z);
+    float length = sqrtf(x*x + y*y + z*z);
     float lengthPlane = sqrtf(x*x + y*y);
 
     runData_p->totalSteps = lengthPlane / maxLen;

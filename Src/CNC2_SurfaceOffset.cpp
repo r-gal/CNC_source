@@ -69,7 +69,15 @@ void SurfaceOffset_c::SetProbe(int x, int y, int val)
 
 int SurfaceOffset_c::GetPoint(int x, int y)
 {
-  return array[x + y*xSize];
+  if((x >= 0) && (y >= 0) && (x < xSize) && (y < ySize))
+  {
+    return array[x + y*xSize];
+  }
+  else
+  {
+    return 0;
+  }
+  
 
 }
 
@@ -91,7 +99,7 @@ int SurfaceOffset_c::AddSurfaceOffset(int x ,int y)
   int val = 0;
   if(active)
   {
-    if((x >= xStart) && (y >= yStart))
+    if((x >= (xStart-xStep)) && (y >= (yStart- yStep)))
     {
       int xTmp = x - xStart;
       int yTmp = y - yStart;
@@ -99,7 +107,7 @@ int SurfaceOffset_c::AddSurfaceOffset(int x ,int y)
       int xIdx = xTmp / xStep;
       int yIdx = yTmp / yStep;
 
-      if((xIdx < xSize) && (yIdx < ySize))
+      if((xIdx <= xSize) && (yIdx <= ySize))
       {
         int xMod = xTmp % xStep;
         int yMod = yTmp % yStep;

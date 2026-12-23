@@ -24,6 +24,12 @@ extern TIM_HandleTypeDef SYNC_TIMER;
 
 CncAxes_c* axes_p = nullptr;
 
+/* deferred-release segment pointers - must be cleared whenever the segment list
+   is flushed, otherwise segments already returned to the free list get pushed
+   back again and the list aliases one object to multiple live segments */
+Segment_c* storedSegment = nullptr;
+Segment_c* storedSegment2 = nullptr;
+
 CNC_ResetAllSig_c resetSig;
 CNC_MoveAgainSig_c moveAgainSig;
 
@@ -361,6 +367,7 @@ void CncAxeProcess_c::main(void)
 
 
           procSeqNo = sig_p->seqNo;
+          printf("procSeqNo = %d\n",procSeqNo);
           ignoreLimiters = sig_p->ignoreLimiters;
           if(CncStatus_c::StatusOk() == true)
           {
@@ -387,6 +394,7 @@ void CncAxeProcess_c::main(void)
           Axe_c::SpeedStop();
           Axe_c::SetSpindleSpeed(0);
           forceBreak = false;
+          procSeqNo = recSeqNo;
 
          
 
@@ -426,6 +434,7 @@ void CncAxeProcess_c::main(void)
         {
           MoveProcessor_c::SetPosition(i, pos[i]);
         }
+        procSeqNo = recSeqNo;
 
         bool state = Axe_c::GetEStopState();
         if(state == true)
@@ -1084,11 +1093,42 @@ void CncAxeProcess_c::CheckEmergencyStop(void)
 
 void CncAxeProcess_c::FlushQueue(void)
 {
+  /* stop all motion sources first: master pulses, speed governor and the
+     segment-boundary interrupt. The sync timer must be stopped here, otherwise
+     it keeps firing with a stale ARR and can consume newly queued segments
+     outside of StartMoving(). */
+  Axe_c::MasterStop();
+  Axe_c::SpeedStop();
+  Axe_c::SyncStop();
+
   Segment_c::ResetList();
+
+  /* the reset above returned every segment (including the ones still
+     referenced by the deferred release) to the free list - drop those
+     references so a later release cannot push a free segment back again */
+  storedSegment = nullptr;
+  storedSegment2 = nullptr;
+
   axes_p->runData.actSegment_p = nullptr;
   axes_p->actSegIdx = -1;
 
+  /* clear per-segment execution state so a stale pulsesLeft/calCnt/nullDetected
+     cannot leak into the next run */
+  axes_p->runData.nullDetected = false;
+  axes_p->runData.state = RUN_IDLE;
+  for(int i=0;i<AXE_NOOF;i++)
+  {
+    axes_p->runData.pulsesLeft[i] = 0;
+    axes_p->runData.calCnt[i] = 0;
+    axes_p->runData.intInProgress[i] = false;
+    axes_p->runData.setSegNr[i] = 0;
+    interruptCheck[i] = false;
+    axes_p->axe_p[i]->SetState(DIR_NONE,0);
+  }
+  axes_p->runData.actSpeed = Axe_c::GetMinSpeed();
+  Axe_c::MasterSetSpeed(axes_p->runData.actSpeed);
 
+  CncAxeProcess_c::actSeqNo = -1;
 }
 
 void CncAxeProcess_c::RunBase(AXE_et axe, DIR_et dir)
@@ -1325,11 +1365,22 @@ void CncAxeProcess_c::HandleManualMove( CNC_ManualMove_c* recSig_p)
 
 }
 
-Segment_c* storedSegment = nullptr;
-Segment_c* storedSegment2 = nullptr;
+/* storedSegment/storedSegment2 are declared near the top of this file */
 
 void ReleaseSegmentISR(Segment_c* seg_p)
 {
+  if(seg_p == nullptr)
+  {
+    /* nothing to defer - release whatever is still held and stop referencing it */
+    if(storedSegment2 != nullptr)
+    {
+      storedSegment2->AddToEmptyISR();
+    }
+    storedSegment2 = nullptr;
+    storedSegment = nullptr;
+    return;
+  }
+
   //seg_p->AddToEmptyISR();
 
   if(storedSegment2 != nullptr)
@@ -1346,6 +1397,19 @@ extern uint32_t globSyncTim;
 void SyncTimerCallback(struct __TIM_HandleTypeDef *htim)
 {
   HAL_GPIO_WritePin(TEST4_GPIO_Port,TEST4_Pin,GPIO_PIN_SET);
+
+  /* idle guard: if regular motion has no active segment the sync interrupt is
+     a leftover (run stopped/flushed). Do not touch the segment list here -
+     consuming a newly queued segment outside of StartMoving() leaves the
+     master/axis timers unconfigured. Just shut the interrupt down. */
+  if((axes_p->runData.regularMove == MOVETYPE_REGULAR) && (axes_p->runData.actSegment_p == nullptr))
+  {
+    Axe_c::MasterStop();
+    Axe_c::SpeedStop();
+    Axe_c::SyncStop();
+    HAL_GPIO_WritePin(TEST4_GPIO_Port,TEST4_Pin,GPIO_PIN_RESET);
+    return;
+  }
 
   int timers[NO_OF_AXES];
   int syncTimer = SYNC_TIMER.Instance->CNT;
@@ -1557,6 +1621,7 @@ void SyncTimerCallback(struct __TIM_HandleTypeDef *htim)
       ReleaseSegmentISR(axes_p->runData.actSegment_p);
       axes_p->runData.actSegment_p = nullptr;
       Axe_c::MasterSetSpeed(Axe_c::GetMinSpeed());
+      Axe_c::SyncStop();
       #if DEBUG_FLOW == 1
       PrintEventList();
       #endif
@@ -1758,6 +1823,16 @@ void AxeSoftPosCallback(struct __TIM_HandleTypeDef *htim)
 
 
   HAL_GPIO_WritePin(TestDirPort[idx],TestDirPin[idx],GPIO_PIN_SET);
+
+  /* idle guard: a pulse interrupt without an active segment belongs to a run
+     that was flushed; counting it would corrupt pos[] and dereference null */
+  if((axes_p->runData.regularMove == MOVETYPE_REGULAR) && (axes_p->runData.actSegment_p == nullptr))
+  {
+    axes_p->runData.intInProgress[idx] = false;
+    HAL_GPIO_WritePin(TestDirPort[idx],TestDirPin[idx],GPIO_PIN_RESET);
+    return;
+  }
+
   DIR_et dir;
   int scale;
 
@@ -1811,18 +1886,14 @@ void AxeSoftPosCallback(struct __TIM_HandleTypeDef *htim)
       }
       if(interruptCheck[idx] == true)
       {
-        printf("unexpected axe interrupt\n");
+        printf("unexpected axe interrupt (segment end) axe=%d seg=%d\n",idx,(int)axes_p->runData.setSegNr[idx]);
       }
       interruptCheck[idx] = true;
     }
     else
     {
-      if(axes_p->runData.setSegNr[idx] > actSegment_p->segmentNr)
+      if(axes_p->runData.setSegNr[idx] == actSegment_p->segmentNr)
       {
-        printf("unexpected axe interrupt\n");
-
-      }
-
       if(axes_p->runData.calCnt[idx]> 0)
       {
         axes_p->axe_p[idx]->SetPeriod(actSegment_p->period[idx]+1,actSegment_p->prescaler[idx],false); /* todo +1 */
@@ -1843,7 +1914,28 @@ void AxeSoftPosCallback(struct __TIM_HandleTypeDef *htim)
         #endif
 
       }
-      axes_p->runData.setSegNr[idx] = actSegment_p->segmentNr;
+        axes_p->runData.setSegNr[idx] = actSegment_p->segmentNr;
+      }
+      else if(axes_p->runData.setSegNr[idx] > actSegment_p->segmentNr)
+      {
+        /* transient: this axis already preloaded the NEXT segment on its last
+           pulse while the sync promotion has not run yet - observed only at
+           the first boundary after a stop/reset restart. Never rewrite ARR
+           with the OLD segment's period here; that would corrupt the
+           preloaded next-segment timing. */
+        if(axes_p->runData.setSegNr[idx] > actSegment_p->segmentNr + 1)
+        {
+          printf("unexpected axe interrupt (lost boundary) axe=%d set=%d act=%d\n",
+                 idx,(int)axes_p->runData.setSegNr[idx],actSegment_p->segmentNr);
+        }
+      }
+      else
+      {
+        /* axis bookkeeping lags the promoted segment (promotion raced the
+           axis's own preload): adopt the promoted segment so calibration
+           upkeep continues from the next pulse */
+        axes_p->runData.setSegNr[idx] = actSegment_p->segmentNr;
+      }
     }
 
 
